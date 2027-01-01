@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+const crypto = require('crypto');
 const dgram = require('dgram');
 const fs = require('fs');
 const https = require('https');
@@ -20,14 +21,15 @@ if (!args.ip) {
   console.error('missing --ip <host LAN address>');
   process.exit(1);
 }
-const root = path.resolve(args.root);
+const root = fs.realpathSync(args.root);
 const ip = args.ip;
 const bind = args.bind || ip;
 const port = Number(args.port);
 const dnsPort = Number(args['dns-port']);
 const upstream = args.upstream;
 const certPath = args.cert || path.join(root, 'certs', 'localhost.pem');
-const logFile = args.log || null;
+// Opened once, before privileges are dropped, so logging keeps working after.
+const logFd = args.log ? fs.openSync(args.log, 'a') : null;
 
 const HOST_MATCH = 'manuals.playstation';
 const BLOCK_MATCHES = ['playstation', 'sonyentertainmentnetwork', 'scea'];
@@ -48,11 +50,60 @@ const MIME = {
 };
 
 function log(message) {
-  const line = `[${new Date().toISOString()}] ${message}`;
+  // Escape control characters: requests and DNS names must not be able to forge
+  // log lines or send escape sequences to the terminal.
+  const safe = String(message).replace(
+    /[\u0000-\u001f\u007f-\u009f\u2028\u2029]/g,
+    (char) => '\\u' + char.charCodeAt(0).toString(16).padStart(4, '0')
+  );
+  const line = `[${new Date().toISOString()}] ${safe}`;
   console.log(line);
-  if (logFile) {
-    fs.appendFileSync(logFile, line + '\n');
+  if (logFd !== null) {
+    fs.writeSync(logFd, line + '\n');
   }
+}
+
+// Refuse to serve payloads that differ from the hashes recorded in the repo.
+function verifyPayloads() {
+  const sums = path.join(root, 'SHA256SUMS');
+  if (!fs.existsSync(sums)) {
+    log('warning: no SHA256SUMS in root, payloads not verified');
+    return;
+  }
+  for (const line of fs.readFileSync(sums, 'utf8').split(/\r?\n/)) {
+    if (!line.trim()) {
+      continue;
+    }
+    const match = /^([0-9a-f]{64}) [ *](.+)$/.exec(line);
+    if (!match) {
+      throw new Error(`malformed SHA256SUMS line: ${line}`);
+    }
+    const data = fs.readFileSync(path.join(root, match[2]));
+    if (crypto.createHash('sha256').update(data).digest('hex') !== match[1]) {
+      throw new Error(`checksum mismatch: ${match[2]}`);
+    }
+    log(`checksum ok ${match[2]}`);
+  }
+}
+
+// Root is only needed to bind ports 53 and 443. Under sudo, switch back to the
+// calling user once both are bound.
+let pendingBinds = 2;
+function dropPrivileges() {
+  pendingBinds -= 1;
+  if (pendingBinds > 0 || !process.getuid || process.getuid() !== 0) {
+    return;
+  }
+  const uid = Number(process.env.SUDO_UID);
+  const gid = Number(process.env.SUDO_GID);
+  if (!uid || !gid) {
+    log('warning: still running as root (not started through sudo)');
+    return;
+  }
+  process.setgroups([gid]);
+  process.setgid(gid);
+  process.setuid(uid);
+  log(`dropped privileges to uid=${uid} gid=${gid}`);
 }
 
 function readName(message, offset) {
@@ -140,28 +191,49 @@ function nxdomain(id, question) {
 function forward(message) {
   return new Promise((resolve) => {
     const socket = dgram.createSocket('udp4');
-    const timer = setTimeout(() => {
-      socket.close();
-      resolve(null);
-    }, 3000);
-    socket.once('message', (response) => {
+    let settled = false;
+    const finish = (response) => {
+      if (settled) {
+        return;
+      }
+      settled = true;
       clearTimeout(timer);
       socket.close();
       resolve(response);
+    };
+    const timer = setTimeout(() => finish(null), 3000);
+    socket.on('error', () => finish(null));
+    socket.on('message', (response) => {
+      if (isReplyTo(message, response)) {
+        finish(response);
+      }
     });
-    socket.once('error', () => {
-      clearTimeout(timer);
-      socket.close();
-      resolve(null);
-    });
-    socket.send(message, 53, upstream, (error) => {
+    // A connected socket only receives datagrams from the upstream itself.
+    socket.connect(53, upstream, (error) => {
       if (error) {
-        clearTimeout(timer);
-        socket.close();
-        resolve(null);
+        finish(null);
+      } else if (!settled) {
+        socket.send(message);
       }
     });
   });
+}
+
+function isReplyTo(request, response) {
+  try {
+    const sent = parseQuestion(request);
+    const got = parseQuestion(response);
+    return (
+      (got.flags & 0x8000) !== 0 &&
+      got.id.equals(sent.id) &&
+      got.qdcount === 1 &&
+      got.qtype === sent.qtype &&
+      got.qclass === sent.qclass &&
+      got.name.toLowerCase() === sent.name.toLowerCase()
+    );
+  } catch (error) {
+    return false;
+  }
 }
 
 async function handleDnsQuery(message) {
@@ -209,28 +281,53 @@ function resolveFile(pathname) {
   const shortPath = stripped.replace(/^\/document\/en\/ps5(?=\/|$)/, '') || '/';
   candidates.push(path.join(root, shortPath));
   for (const candidate of candidates) {
-    const resolved = path.resolve(candidate);
-    if (resolved !== root && !resolved.startsWith(root + path.sep)) {
-      continue;
-    }
     try {
-      const stat = fs.statSync(resolved);
-      if (stat.isFile()) {
-        return resolved;
+      let resolved = fs.realpathSync(candidate);
+      const directory = fs.statSync(resolved).isDirectory();
+      if (directory) {
+        resolved = fs.realpathSync(path.join(resolved, 'index.html'));
       }
-      if (stat.isDirectory()) {
-        const index = path.join(resolved, 'index.html');
-        if (fs.existsSync(index) && fs.statSync(index).isFile()) {
-          return index;
-        }
+      if (isServable(resolved) && fs.statSync(resolved).isFile()) {
+        return { file: resolved, directory };
       }
     } catch (error) {}
   }
   return null;
 }
 
+// Only web assets inside root: no dotfiles (.git), no certs/, and no file type
+// missing from MIME (so no .pem or .key). Takes a path with symlinks resolved.
+function isServable(resolved) {
+  const relative = path.relative(root, resolved);
+  const parts = relative.split(path.sep);
+  return (
+    !path.isAbsolute(relative) &&
+    !parts.some((part) => part.startsWith('.')) &&
+    parts[0].toLowerCase() !== 'certs' &&
+    Object.hasOwn(MIME, path.extname(resolved).toLowerCase())
+  );
+}
+
+function loadCertificate() {
+  try {
+    return fs.readFileSync(certPath);
+  } catch (error) {
+    console.error(`cannot read certificate ${certPath}: ${error.message}`);
+    console.error('run start.sh to generate one, or pass --cert <file with certificate and key>');
+    process.exit(1);
+  }
+}
+
+try {
+  verifyPayloads();
+} catch (error) {
+  log(`refusing to start: ${error.message}`);
+  process.exit(1);
+}
+
+const certificate = loadCertificate();
 const server = https.createServer(
-  { key: fs.readFileSync(certPath), cert: fs.readFileSync(certPath) },
+  { key: certificate, cert: certificate },
   (req, res) => {
     let pathname;
     try {
@@ -264,11 +361,20 @@ const server = https.createServer(
       res.end('method not allowed');
       return;
     }
-    const file = resolveFile(pathname);
-    if (!file) {
+    const found = resolveFile(pathname);
+    if (!found) {
       log(`${req.method} ${pathname} 404`);
       res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
       res.end('not found');
+      return;
+    }
+    const { file, directory } = found;
+    if (directory && !pathname.endsWith('/')) {
+      // Without the trailing slash the page's relative script URLs break.
+      const location = encodeURIComponent(path.posix.basename(pathname)) + '/';
+      log(`${req.method} ${pathname} 302 ${location}`);
+      res.writeHead(302, { Location: location });
+      res.end();
       return;
     }
     const stat = fs.statSync(file);
@@ -282,7 +388,12 @@ const server = https.createServer(
       res.end();
       return;
     }
-    fs.createReadStream(file).pipe(res);
+    const stream = fs.createReadStream(file);
+    stream.on('error', (error) => {
+      log(`read failed ${file}: ${error.message}`);
+      res.destroy();
+    });
+    stream.pipe(res);
   }
 );
 
@@ -293,6 +404,7 @@ server.on('error', (error) => {
 
 server.listen(port, bind, () => {
   log(`https ${ip}:${port} root=${root}`);
+  dropPrivileges();
 });
 
 const udp = dgram.createSocket({ type: 'udp4', reuseAddr: true });
@@ -312,4 +424,5 @@ udp.on('error', (error) => {
 });
 udp.bind(dnsPort, bind, () => {
   log(`dns ${bind}:${dnsPort} upstream=${upstream}`);
+  dropPrivileges();
 });

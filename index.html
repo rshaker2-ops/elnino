@@ -58,23 +58,28 @@
          chain, then runs fontranges_main(). All on-screen output goes through #console. -->
     <script>
       (function () {
-        // Primary: the src/main.js next to this page. On some hosts (e.g. the
-        // manuals.playstation.net redirect) that relative load intermittently
-        // fails, so fall back to the canonical GitHub Pages copy.
-        const FALLBACK = 'https://breadjs.github.io/elnino/src/main.js';
-        const cacheBust = '?v=' + Date.now();
+        // Only ever run the src/main.js served next to this page. That load can
+        // fail intermittently on some hosts, so retry it, but never fall back to
+        // a copy controlled by someone else.
+        const MAX_ATTEMPTS = 4;
 
-        function load(src, onerror) {
+        function load(attempt) {
           const script = document.createElement('script');
-          script.src = src + cacheBust;
+          script.src = 'src/main.js?v=' + Date.now();
           script.async = false;
-          if (onerror) script.onerror = onerror;
+          script.onerror = function () {
+            script.remove();
+            if (attempt < MAX_ATTEMPTS) {
+              setTimeout(function () { load(attempt + 1); }, 500 * attempt);
+              return;
+            }
+            document.getElementById('console').textContent =
+              '[-] Could not load src/main.js from this host. Reload the page to try again.\n';
+          };
           document.body.appendChild(script);
         }
 
-        load('src/main.js', function () {
-          load(FALLBACK);
-        });
+        load(1);
       })();
     </script>
   </body>

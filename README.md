@@ -9,13 +9,40 @@ served at the site root.
 
 ## How to use
 
-1. On your PS5, go to **Settings → Network → Set Up Internet Connection**, edit
-   your connection, and set the **Primary DNS** to **`45.56.67.85`**. Leave the
-   **Secondary DNS** empty.
-2. Open the **User's Guide** from Settings — with the DNS set, this opens the
-   browser.
-3. In that browser, go to **`https://breadjs.github.io/elnino/`**. The chain
+You need a computer on the same network as the PS5, with Node.js and OpenSSL
+installed. It answers the PS5's DNS lookups and serves this page, so you do not
+have to trust anyone else's DNS server.
+
+1. On the computer, run this from the repository, with the computer's LAN address
+   and the DNS server lookups should be forwarded to (your router, or a public
+   resolver such as `1.1.1.1`):
+
+   ```bash
+   ./start.sh --ip 192.168.1.50 --upstream 1.1.1.1
+   ```
+
+   The first run generates a TLS certificate in `certs/`. It contains a private
+   key that is yours alone: do not share or commit it. `sudo` is needed only to
+   open ports 53 and 443.
+2. On your PS5, go to **Settings → Network → Set Up Internet Connection**, edit
+   your connection, and set the **Primary DNS** to the computer's LAN address.
+   Leave the **Secondary DNS** empty.
+3. Open the **User's Guide** from Settings. It opens this page, and the chain
    starts on its own — watch the Logs panel.
+4. When you are done, set the PS5's DNS back to automatic. While it points at the
+   computer, other PlayStation addresses are blocked, so PSN does not work.
+
+## Security notes
+
+- After the jailbreak, the payload loader (port 9021) and Payload Manager (port
+  8084) listen on the whole network with no known login. Keep the console on a
+  network without devices you do not trust, and restart it to close the loader.
+- Earlier versions of this repository shipped a TLS private key in
+  `certs/localhost.pem`. It is public: if you ever installed that certificate as
+  trusted, remove it.
+- `SHA256SUMS` records the bundled binaries, and the local host refuses to start if
+  they differ. This detects changed files; it does not show what they were built
+  from.
 
 ## Supported firmware
 
