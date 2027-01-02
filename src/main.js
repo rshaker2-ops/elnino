@@ -30,9 +30,7 @@ const LOAD_TIMEOUT_MS = 15000;
 const CACHE_TAG = String(Date.now());
 
 // Base URL for the rest of the src/ chain. Derived from where main.js itself
-// was loaded from, so if index.html fell back to the GitHub Pages copy of
-// main.js, its dependencies are pulled from the same origin rather than from
-// the (possibly broken) host the page is served on.
+// was loaded from, so its dependencies always come from the same place.
 const CHAIN_BASE = (function () {
   const self = document.currentScript && document.currentScript.src;
   // Strip the trailing "src/main.js" (and any query string) to get the root
@@ -148,8 +146,13 @@ async function main() {
     // handle -- it mallocs Content-Length (the COMPRESSED size) and reads gzip
     // bytes, so the ELF is corrupt/truncated. raw.githubusercontent.com serves
     // it raw: application/octet-stream, real Content-Length, no gzip, 200 direct
-    // (no redirect). Change the owner/repo/branch here if you fork or rename.
-    const pmUrl = 'https://raw.githubusercontent.com/BreadJS/elnino/main/payloads/pldmgr_v0.6.6.elf';
+    // (no redirect).
+    // Pinned to a full commit hash, not a branch, so later pushes cannot change
+    // what the console runs. elfldr downloads it itself, so the page cannot check
+    // a hash. To ship a new payload: push it, then put that commit's hash here and
+    // update SHA256SUMS. Change the owner/repo too if you fork or rename.
+    const pmUrl =
+      'https://raw.githubusercontent.com/rshaker2-ops/elnino/c8f63be06bd127b2af18460a9482a6ba1ca77199/payloads/pldmgr_v0.6.6.elf';
     const dest = 'http://127.0.0.1:9021/?uri=' + encodeURIComponent(pmUrl);
     logger.info('');
     logger.info('=== Jailbreak complete — loading PS5 Payload Manager v0.6.6 now… ===');
